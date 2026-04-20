@@ -265,9 +265,13 @@ impl Timer {
                 }
             }
             Timer::Retransmit { expires_at, delay } if timestamp >= expires_at => {
+                // Exponential backoff capped at RTTE_MAX_RTO so repeated loss
+                // can't push the retransmit interval into the minutes range.
+                let max_delay = Duration::from_millis(RTTE_MAX_RTO as u64);
+                let next_delay = core::cmp::min(delay * 2, max_delay);
                 *self = Timer::Retransmit {
-                    expires_at: timestamp + delay,
-                    delay: delay * 2,
+                    expires_at: timestamp + next_delay,
+                    delay: next_delay,
                 }
             }
             Timer::Retransmit { .. } => (),
