@@ -117,3 +117,9 @@ required-features = ["std", "medium-ieee802154", "phy-raw_socket", "proto-sixlow
 
 [profile.release]
 debug = 2
+
+# Vendored change: declare the fuzzing cfg the wire parsers probe with
+# cfg!(fuzzing) (set externally by the fuzz harness via RUSTFLAGS), so builds
+# without it don't warn unexpected_cfgs on every wire module.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
