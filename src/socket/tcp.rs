@@ -1637,6 +1637,11 @@ impl<'a> TcpSocket<'a> {
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no + 1;
                 self.remote_last_ack = Some(repr.seq_number);
+                // Latch the peer's SACK-permitted from the SYN-ACK, as the LISTEN
+                // path does from the SYN. Without this an active-open socket
+                // never emits SACK ranges, so a netstack sender talking to a
+                // smoltcp client fell back to one-hole-per-RTT NewReno repair.
+                self.remote_has_sack = repr.sack_permitted;
                 self.remote_win_scale = repr.window_scale;
                 // Remote doesn't support window scaling, don't do it.
                 if self.remote_win_scale.is_none() {
