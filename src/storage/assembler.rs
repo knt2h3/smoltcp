@@ -85,15 +85,21 @@ impl Contig {
 use alloc::boxed::Box;
 #[cfg(feature = "std")]
 use std::boxed::Box;
+// Pangaea: 512 rather than upstream's 32. With 32, a receiver that has
+// collected more than 32 out-of-order islands (a WAN burst loss) silently
+// drops every in-order segment that only partly fills its first hole
+// (`add_contig_at` needs a free slot to split the hole), so a sender whose
+// RTO resends one segment at a time is wedged for good. The array is boxed
+// here, so the cost is a few KiB per socket.
 #[cfg(any(feature = "std", feature = "alloc"))]
-const CONTIG_COUNT: usize = 32;
+const CONTIG_COUNT: usize = 512;
 
 #[cfg(not(any(feature = "std", feature = "alloc")))]
 const CONTIG_COUNT: usize = 4;
 
 /// A buffer (re)assembler.
 ///
-/// Currently, up to a hardcoded limit of 4 or 32 holes can be tracked in the buffer.
+/// Currently, up to a hardcoded limit of 4 or 512 holes can be tracked in the buffer.
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq, Eq, Clone))]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
