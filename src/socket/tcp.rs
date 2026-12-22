@@ -304,6 +304,38 @@ enum AckDelayTimer {
     Immediate,
 }
 
+// Pangaea: sample delivered bytes, not arrivals or queued writes. A slow
+// reader and a blocked peer must not cause repeated allocations.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+struct BufferTuning {
+    limit: usize,
+    since: Option<Instant>,
+    read: usize,
+    acked: usize,
+}
+
+#[cfg(feature = "std")]
+impl BufferTuning {
+    // Allow two flights of data. Grow at most twofold per sample, and
+    // retain the high-water mark until close to avoid reallocating on bursts.
+    fn target(current: usize, limit: usize, delivered: usize, elapsed: u64, rtt: u64) -> usize {
+        let flight = (delivered as u64).saturating_mul(rtt) / elapsed;
+        if flight >= (current / 2) as u64 {
+            (current * 2).min(limit)
+        } else {
+            current
+        }
+    }
+
+    fn grow(buffer: &mut SocketBuffer<'_>, capacity: usize) {
+        let mut data = alloc::vec![0; capacity];
+        let len = buffer.dequeue_slice(&mut data);
+        *buffer = SocketBuffer::new(data);
+        buffer.enqueue_unallocated(len);
+    }
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -315,6 +347,8 @@ pub struct TcpSocket<'a> {
     state: State,
     timer: Timer,
     rtte: RttEstimator,
+    #[cfg(feature = "std")]
+    tuning: Option<BufferTuning>,
     assembler: Assembler,
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
@@ -417,6 +451,8 @@ impl<'a> TcpSocket<'a> {
             state: State::Closed,
             timer: Timer::new(),
             rtte: RttEstimator::default(),
+            #[cfg(feature = "std")]
+            tuning: None,
             assembler: Assembler::new(rx_buffer.capacity()),
             tx_buffer: tx_buffer,
             rx_buffer: rx_buffer,
@@ -639,6 +675,10 @@ impl<'a> TcpSocket<'a> {
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte = RttEstimator::default();
+        #[cfg(feature = "std")]
+        {
+            self.tuning = None;
+        }
         self.assembler = Assembler::new(self.rx_buffer.capacity());
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -696,6 +736,71 @@ impl<'a> TcpSocket<'a> {
         self.remote_endpoint = IpEndpoint::default();
         self.set_state(State::Listen);
         Ok(())
+    }
+
+    /// Allow a listening socket to grow each queue up to `limit` bytes.
+    /// Negotiate the scale for the ceiling before SYN-ACK, but advertise
+    /// only storage we already have. A peer without scaling gets at most 65535.
+    #[cfg(feature = "std")]
+    pub fn enable_buffer_tuning(&mut self, limit: usize) -> Result<()> {
+        if self.state != State::Listen
+            || limit > 1 << 30
+            || limit < self.recv_capacity().max(self.send_capacity())
+            || limit == 0
+        {
+            return Err(Error::Illegal);
+        }
+        self.remote_win_shift = (usize::BITS - limit.leading_zeros())
+            .saturating_sub(16)
+            .min(14) as u8;
+        self.tuning = Some(BufferTuning {
+            limit,
+            since: None,
+            read: 0,
+            acked: 0,
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "std")]
+    fn tune_buffers(&mut self, now: Instant, ack_len: usize) {
+        let Some(tuning) = &mut self.tuning else {
+            return;
+        };
+        tuning.acked = tuning.acked.saturating_add(ack_len);
+        let since = tuning.since.get_or_insert(now);
+        let elapsed = (now - *since).total_millis();
+        let rtt = u64::from(self.rtte.rtt.max(1));
+        if elapsed < rtt {
+            return;
+        }
+        *since = now;
+        let rx_limit = tuning
+            .limit
+            .min((u16::MAX as usize) << self.remote_win_shift);
+        let rx = BufferTuning::target(
+            self.rx_buffer.capacity(),
+            rx_limit,
+            mem::take(&mut tuning.read),
+            elapsed,
+            rtt,
+        );
+        let tx = BufferTuning::target(
+            self.tx_buffer.capacity(),
+            tuning.limit,
+            mem::take(&mut tuning.acked),
+            elapsed,
+            rtt,
+        );
+        // Bytes beyond a hole live outside the readable ring. Wait for the
+        // gap to close instead of discarding out-of-order data on resize.
+        if rx > self.rx_buffer.capacity() && self.assembler.is_empty() {
+            BufferTuning::grow(&mut self.rx_buffer, rx);
+            self.assembler = Assembler::new(rx);
+        }
+        if tx > self.tx_buffer.capacity() {
+            BufferTuning::grow(&mut self.tx_buffer, tx);
+        }
     }
 
     /// Connect to a given endpoint.
@@ -1010,6 +1115,10 @@ impl<'a> TcpSocket<'a> {
         let _old_length = self.rx_buffer.len();
         let (size, result) = f(&mut self.rx_buffer);
         self.remote_seq_no += size;
+        #[cfg(feature = "std")]
+        if let Some(tuning) = &mut self.tuning {
+            tuning.read = tuning.read.saturating_add(size);
+        }
         if size > 0 {
             #[cfg(any(test, feature = "verbose"))]
             net_trace!(
@@ -1771,6 +1880,9 @@ impl<'a> TcpSocket<'a> {
             #[cfg(feature = "async")]
             self.tx_waker.wake();
         }
+
+        #[cfg(feature = "std")]
+        self.tune_buffers(cx.now(), ack_len);
 
         if let Some(ack_number) = repr.ack_number {
             // TODO: When flow control is implemented,
@@ -2866,6 +2978,63 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn autotuning_waits_for_demand_and_preserves_wrapped_data() {
+        let mut s = socket_with_buffer_sizes(8192, 8192);
+        s.listen(LOCAL_END).unwrap();
+        s.enable_buffer_tuning(2 << 20).unwrap();
+        assert_eq!(s.remote_win_shift, 6);
+        assert_eq!(s.scaled_window(), 128);
+        s.tune_buffers(Instant::from_millis(0), 0);
+        s.tune_buffers(Instant::from_millis(300), 0);
+        assert_eq!((s.recv_capacity(), s.send_capacity()), (8192, 8192));
+        s.state = State::Established;
+        let bytes = [7; 8192];
+        assert_eq!(s.rx_buffer.enqueue_slice(&bytes), 8192);
+        assert_eq!(s.recv_slice(&mut [0; 6000]).unwrap(), 6000);
+        assert_eq!(s.rx_buffer.enqueue_slice(&[8; 4096]), 4096);
+        s.tune_buffers(Instant::from_millis(600), 0);
+        assert_eq!((s.recv_capacity(), s.send_capacity()), (16384, 8192));
+        let mut out = [0; 6288];
+        assert_eq!(s.recv_slice(&mut out).unwrap(), out.len());
+        assert_eq!(&out[..2192], &[7; 2192]);
+        assert_eq!(&out[2192..], &[8; 4096]);
+        s.tune_buffers(Instant::from_millis(900), 8192);
+        assert_eq!((s.recv_capacity(), s.send_capacity()), (16384, 16384));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn autotuning_defers_growth_across_holes_and_respects_unscaled_peers() {
+        let mut s = socket_with_buffer_sizes(8192, 8192);
+        s.listen(LOCAL_END).unwrap();
+        s.enable_buffer_tuning(2 << 20).unwrap();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: None,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.remote_win_shift, 0);
+        s.assembler.add(20, 10).unwrap();
+        s.tuning.as_mut().unwrap().read = 8192;
+        s.tune_buffers(Instant::from_millis(300), 0);
+        assert_eq!(s.recv_capacity(), 8192);
+        assert!(!s.assembler.is_empty());
+        s.assembler.add(0, 20).unwrap();
+        assert_eq!(s.assembler.remove_front(), Some(30));
+        for i in 2..8 {
+            s.tuning.as_mut().unwrap().read = 65536;
+            s.tune_buffers(Instant::from_millis(i * 300), 0);
+        }
+        assert_eq!(s.recv_capacity(), 65535);
     }
 
     #[test]
